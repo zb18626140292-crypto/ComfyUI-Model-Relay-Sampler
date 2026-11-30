@@ -1,10 +1,13 @@
 import { app } from "../../scripts/app.js";
 
+const SCHEDULE_NODE = "ModelRelaySamplerDualSchedule";
 const NODE_TYPES = new Set([
     "ModelRelaySamplerDualPercent",
     "ModelRelaySamplerDualSNR",
+    "ModelRelaySamplerDualSteps",
+    SCHEDULE_NODE,
     "QwenImage21DualPercentSampler",
-    "QwenImage21DualSNRSampler"
+    "QwenImage21DualSNRSampler",
 ]);
 const originalOrders = new WeakMap();
 
@@ -25,21 +28,32 @@ function restoreOriginalOrder(node) {
     widgets.splice(0, widgets.length, ...ordered);
 }
 
-function applyLayout(node) {
+function moveWidgetBefore(widgets, name, beforeName) {
+    const from = widgets.findIndex((widget) => widget.name === name);
+    const to = widgets.findIndex((widget) => widget.name === beforeName);
+    if (to >= 0 && from > to) {
+        const [widget] = widgets.splice(from, 1);
+        widgets.splice(to, 0, widget);
+    }
+}
+
+function applyLayout(node, nodeName) {
     if (!Array.isArray(node.widgets)) return;
     rememberOrder(node);
-    for (const stage of ["stage_one", "stage_two"]) {
-        const cfgIndex = node.widgets.findIndex((widget) => widget.name === `${stage}_cfg`);
-        const stepsIndex = node.widgets.findIndex((widget) => widget.name === `${stage}_steps`);
-        if (cfgIndex >= 0 && stepsIndex > cfgIndex) {
-            const [steps] = node.widgets.splice(stepsIndex, 1);
-            node.widgets.splice(cfgIndex, 0, steps);
+    if (nodeName === SCHEDULE_NODE) {
+        moveWidgetBefore(node.widgets, "stage_one_run_steps", "stage_one_cfg");
+        moveWidgetBefore(node.widgets, "stage_one_total_steps", "stage_one_cfg");
+        moveWidgetBefore(node.widgets, "stage_two_start_at_step", "stage_two_cfg");
+        moveWidgetBefore(node.widgets, "stage_two_total_steps", "stage_two_cfg");
+    } else {
+        for (const stage of ["stage_one", "stage_two"]) {
+            moveWidgetBefore(node.widgets, `${stage}_steps`, `${stage}_cfg`);
         }
-    }
-    const mode = node.widgets.find((widget) => widget.name === "redraw_mode");
-    if (mode) {
-        mode.hidden = true;
-        mode.options = { ...(mode.options || {}), hidden: true };
+        const mode = node.widgets.find((widget) => widget.name === "redraw_mode");
+        if (mode) {
+            mode.hidden = true;
+            mode.options = { ...(mode.options || {}), hidden: true };
+        }
     }
     node.setDirtyCanvas?.(true, true);
 }
@@ -47,13 +61,14 @@ function applyLayout(node) {
 app.registerExtension({
     name: "ModelRelaySampler.WidgetLayout",
     beforeRegisterNodeDef(nodeType, nodeData) {
-        if (!NODE_TYPES.has(nodeData?.name) || nodeType.prototype.__relayWidgetLayout) return;
+        const nodeName = nodeData?.name;
+        if (!NODE_TYPES.has(nodeName) || nodeType.prototype.__relayWidgetLayout) return;
         Object.defineProperty(nodeType.prototype, "__relayWidgetLayout", { value: true });
 
         const onNodeCreated = nodeType.prototype.onNodeCreated;
         nodeType.prototype.onNodeCreated = function () {
             const result = onNodeCreated?.apply(this, arguments);
-            applyLayout(this);
+            applyLayout(this, nodeName);
             return result;
         };
 
@@ -64,7 +79,7 @@ app.registerExtension({
             try {
                 return configure?.apply(this, arguments);
             } finally {
-                applyLayout(this);
+                applyLayout(this, nodeName);
             }
         };
 

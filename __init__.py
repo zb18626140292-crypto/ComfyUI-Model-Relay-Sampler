@@ -4,9 +4,17 @@ from .model_relay_sampler import (
     NODE_CLASS_MAPPINGS as RELAY_NODE_CLASS_MAPPINGS,
     NODE_DISPLAY_NAME_MAPPINGS as RELAY_NODE_DISPLAY_NAME_MAPPINGS,
 )
+from .schedule_relay import ModelRelaySamplerDualSchedule, _ModelRelayScheduleSecondStage
 
-NODE_CLASS_MAPPINGS = dict(RELAY_NODE_CLASS_MAPPINGS)
-NODE_DISPLAY_NAME_MAPPINGS = dict(RELAY_NODE_DISPLAY_NAME_MAPPINGS)
+NODE_CLASS_MAPPINGS = {
+    **RELAY_NODE_CLASS_MAPPINGS,
+    "ModelRelaySamplerDualSchedule": ModelRelaySamplerDualSchedule,
+    "ModelRelayScheduleSecondStage": _ModelRelayScheduleSecondStage,
+}
+NODE_DISPLAY_NAME_MAPPINGS = {
+    **RELAY_NODE_DISPLAY_NAME_MAPPINGS,
+    "ModelRelaySamplerDualSchedule": "模型接力采样器（双采·独立时间表）",
+}
 
 WEB_DIRECTORY = "./js"
 

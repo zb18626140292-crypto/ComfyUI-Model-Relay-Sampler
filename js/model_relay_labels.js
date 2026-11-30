@@ -3,6 +3,7 @@ import { app } from "../../scripts/app.js";
 const NODE_TYPES = new Set([
     "ModelRelaySamplerDualPercent",
     "ModelRelaySamplerDualSNR",
+    "ModelRelaySamplerDualSteps",
 ]);
 
 const WIDGET_LABELS = {
@@ -38,11 +39,16 @@ const INPUT_LABELS = {
     stage_two_positive: "模型二正向",
     stage_two_negative: "模型二负向",
     latent_image: "输入潜变量",
+    sigmas_1: "模型一西格玛（可选）",
+    sigmas_2: "模型二西格玛（可选）",
 };
 
 function applyChineseLabels(node) {
     for (const widget of node?.widgets || []) {
-        const label = WIDGET_LABELS[widget?.name];
+        const actualSteps = (node.comfyClass || node.type) === "ModelRelaySamplerDualSteps";
+        const label = actualSteps && widget?.name === "stage_one_steps" ? "模型一实际步数"
+            : actualSteps && widget?.name === "stage_two_steps" ? "模型二实际步数"
+            : WIDGET_LABELS[widget?.name];
         if (!label) continue;
         widget.label = label;
         widget.options = { ...(widget.options || {}), label };
@@ -60,7 +66,7 @@ function applyChineseLabels(node) {
     }
 }
 
-function installLabelOverrides(nodeType) {
+function installLabelOverrides(nodeType, nodeName) {
     if (nodeType.prototype.__modelRelayChineseLabels) return;
     Object.defineProperty(nodeType.prototype, "__modelRelayChineseLabels", {
         value: true,
@@ -82,7 +88,8 @@ function installLabelOverrides(nodeType) {
         // after memory_mode. Identify it by its boolean value and the numeric
         // handoff value that follows, rather than total widget count: newer
         // optional controls may have been appended since the workflow saved.
-        if (Array.isArray(info?.widgets_values) && Array.isArray(this.widgets)) {
+        if (nodeName !== "ModelRelaySamplerDualSteps"
+            && Array.isArray(info?.widgets_values) && Array.isArray(this.widgets)) {
             const memoryIndex = this.widgets.findIndex(
                 (widget) => widget?.name === "memory_mode",
             );
@@ -132,7 +139,7 @@ app.registerExtension({
     name: "ModelRelaySampler.ChineseLabels",
     async beforeRegisterNodeDef(nodeType, nodeData) {
         if (NODE_TYPES.has(nodeData?.name)) {
-            installLabelOverrides(nodeType);
+            installLabelOverrides(nodeType, nodeData.name);
         }
     },
 });

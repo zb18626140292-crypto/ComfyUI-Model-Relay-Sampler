@@ -90,7 +90,7 @@ def _execution_result(results, statistics, model):
     statistics["width"] = None if samples.is_nested else int(samples.shape[-1]) * ratio
     statistics["height"] = None if samples.is_nested else int(samples.shape[-2]) * ratio
     summaries = []
-    for index, stage in enumerate(statistics.get("stages", []), 1):
+    for index, stage in enumerate(statistics.get("stages", []), statistics.get("stage_number_start", 1)):
         summaries.append(
             f"模型{index}：{stage['steps']}步，前向调用{stage.get('forward_calls', 0)}次，阶段{stage['seconds']:.2f}秒"
         )
@@ -199,6 +199,53 @@ def _master_sigmas(model, steps, scheduler, denoise):
         sigmas = sigmas[-(steps + 1) :]
 
     return sigmas.to(comfy.model_management.intermediate_device())
+
+
+def _actual_step_sigmas(sigmas, steps, label, tail=False):
+    """Select exactly `steps` intervals without changing the supplied tensor."""
+    if not torch.is_tensor(sigmas) or sigmas.ndim != 1:
+        raise ValueError(f"{label} 必须是原生 SIGMAS 节点输出的一维张量。")
+    if sigmas.numel() < steps + 1:
+        raise ValueError(
+            f"{label} 只有 {sigmas.numel()} 个 sigma，执行 {steps} 步至少需要 "
+            f"{steps + 1} 个。请增加上游 sigma 步数或减少本阶段实际步数。"
+        )
+    selected = (sigmas[-(steps + 1):] if tail else sigmas[:steps + 1]).clone()
+    if not selected.is_floating_point():
+        selected = selected.float()
+    if not torch.isfinite(selected).all() or (selected < 0).any():
+        raise ValueError(f"{label} 中使用的 sigma 必须是有限的非负数。")
+    return selected.to(comfy.model_management.intermediate_device())
+
+
+def _actual_step_sigma_pair(model_1, model_2, steps_1, scheduler_1, steps_2,
+                            scheduler_2, denoise, sigmas_1=None, sigmas_2=None):
+    # Both default schedules describe the same total number of intervals. The
+    # user-facing counts are actual execution counts, not planned percentages.
+    total_steps = steps_1 + steps_2
+    first = _actual_step_sigmas(
+        _master_sigmas(model_1, total_steps, scheduler_1, denoise)
+        if sigmas_1 is None else sigmas_1,
+        steps_1, "模型一 SIGMAS",
+    )
+    second = _actual_step_sigmas(
+        _master_sigmas(model_2, total_steps, scheduler_2, denoise)
+        if sigmas_2 is None else sigmas_2,
+        steps_2, "模型二 SIGMAS", tail=True,
+    )
+    boundary = float(first[-1])
+    if boundary <= 0.0 or float(second[0]) <= 0.0:
+        raise ValueError(
+            "双采交接点的 sigma 必须大于 0。模型一取前 N+1 项，模型二取后 M+1 项；"
+            "请给一采保留未完成的噪声区间，或关闭模型二进行完整单采。"
+        )
+    # Continue the exact state emitted by stage one, even when the two models
+    # use different schedules. This scales noise levels, never step counts.
+    second = second * (boundary / float(second[0]))
+    second[0] = first[-1]
+    if not torch.isfinite(second).all():
+        raise ValueError("模型二 SIGMAS 对齐后超出当前浮点精度的范围，请调整曲线或使用更高精度。")
+    return first, second, boundary
 
 
 def _handoff_indices(sigmas, mode, handoffs):
@@ -451,6 +498,13 @@ def _random_noise(latent, seed):
     return comfy.sample.prepare_noise(latent["samples"], seed, batch_indices)
 
 
+def _single_frame_noise_mask(mask, samples):
+    if mask is not None and samples.ndim == 5 and mask.ndim < 5:
+        # Core would interpret the mask batch as time without an explicit T=1.
+        return mask.reshape(-1, 1, 1, *mask.shape[-2:])
+    return mask
+
+
 def _target_latent_size(latent_image, model, final_width, final_height):
     if latent_image.is_nested:
         raise ValueError("模型接力采样器暂不支持嵌套 latent 的内部尺寸放大。")
@@ -661,6 +715,7 @@ def _sample_stage(
     noise_mask,
     seed,
     statistics=None,
+    x0_output=None,
 ):
     if sigmas.shape[-1] <= 1:
         return latent_image
@@ -669,7 +724,7 @@ def _sample_stage(
     model = _statistics_model(model, statistics)
     sampler = comfy.samplers.sampler_object(sampler_name)
     stage_steps = sigmas.shape[-1] - 1
-    callback = latent_preview.prepare_callback(model, stage_steps)
+    callback = latent_preview.prepare_callback(model, stage_steps, x0_output)
     disable_pbar = not comfy.utils.PROGRESS_BAR_ENABLED
 
     return comfy.sample.sample_custom(
@@ -706,6 +761,7 @@ def _run_relay(
     upscale_method,
     upscale_denoise_strength=UPSCALE_RENOISE_FRACTION,
     statistics=None,
+    custom_sigmas=None,
 ):
     models = [stage["model"] for stage in stages]
     signatures = _check_compatibility(models, compatibility)
@@ -757,7 +813,10 @@ def _run_relay(
         output.pop("downscale_ratio_temporal", None)
         return output, [output.copy() for _ in stages]
 
-    sigmas = _master_sigmas(models[0], steps, scheduler, denoise)
+    sigmas = (
+        _master_sigmas(models[0], steps, scheduler, denoise)
+        if custom_sigmas is None else _actual_step_sigmas(custom_sigmas, steps, "模型一 SIGMAS")
+    )
     runtime_sigmas = sigmas.clone()
     indices = _handoff_indices(sigmas, handoff_mode, handoffs)
     boundaries = [0, *indices, steps]
@@ -895,7 +954,7 @@ def _run_relay(
 
 
 def _independent_first_stage(stage, latent, seed, sigmas, memory_mode, offload,
-                              statistics=None, normalized=False):
+                              statistics=None, normalized=False, denoised_output=False):
     output = latent.copy()
     if not normalized:
         output["samples"] = comfy.sample.fix_empty_latent_channels(
@@ -915,11 +974,19 @@ def _independent_first_stage(stage, latent, seed, sigmas, memory_mode, offload,
     started = time.perf_counter()
     complete = False
     try:
+        if denoised_output and "noise_mask" in output:
+            output["noise_mask"] = _single_frame_noise_mask(output["noise_mask"], output["samples"])
+        x0_output = {} if denoised_output and float(sigmas[-1]) > 0 else None
         output["samples"] = _sample_stage(
             stage["model"], stage["positive"], stage["negative"], stage["cfg"],
             stage["sampler"], sigmas, output["samples"], _random_noise(output, seed),
-            output.get("noise_mask"), seed, stage_stats,
+            output.get("noise_mask"), seed, stage_stats, x0_output,
         )
+        if x0_output is not None:
+            x0 = x0_output.get("x0")
+            if x0 is None:
+                raise ValueError("当前一采采样器未提供去噪预测，请换用 Euler 等支持预览回调的采样器。")
+            output["samples"] = stage["model"].model.process_latent_out(x0.cpu())
         complete = True
     finally:
         elapsed = time.perf_counter() - started
@@ -1019,6 +1086,8 @@ def _run_dual_independent(
     redraw_mode="旧版噪声上限",
     statistics=None,
     graph_context=None,
+    custom_sigmas_1=None,
+    custom_sigmas_2=None,
 ):
     if len(stages) == 1:
         return _run_relay(
@@ -1039,6 +1108,7 @@ def _run_dual_independent(
             upscale_method,
             upscale_denoise_strength,
             statistics,
+            custom_sigmas=custom_sigmas_1 if handoff_mode == "steps" else None,
         )
 
     models = [stage["model"] for stage in stages]
@@ -1074,28 +1144,35 @@ def _run_dual_independent(
             or target_height != latent_image.shape[-2]
         )
 
-    minimum_stage_1_steps = (
-        minimum_upscale_stage_1_steps if upscale_requested else 1
-    )
-    (
-        stage_1_sigmas,
-        stage_2_sigmas,
-        stage_1_end,
-        stage_2_start,
-        boundary_sigma,
-        protected,
-    ) = _dual_sigma_pair(
-        models[0],
-        models[1],
-        steps_1,
-        scheduler_1,
-        steps_2,
-        scheduler_2,
-        denoise,
-        handoff_mode,
-        handoff_value,
-        minimum_stage_1_steps,
-    )
+    if handoff_mode == "steps":
+        stage_1_sigmas, stage_2_sigmas, boundary_sigma = _actual_step_sigma_pair(
+            models[0], models[1], steps_1, scheduler_1, steps_2, scheduler_2,
+            denoise, custom_sigmas_1, custom_sigmas_2,
+        )
+        stage_1_end, stage_2_start, protected = steps_1, steps_1, False
+    else:
+        minimum_stage_1_steps = (
+            minimum_upscale_stage_1_steps if upscale_requested else 1
+        )
+        (
+            stage_1_sigmas,
+            stage_2_sigmas,
+            stage_1_end,
+            stage_2_start,
+            boundary_sigma,
+            protected,
+        ) = _dual_sigma_pair(
+            models[0],
+            models[1],
+            steps_1,
+            scheduler_1,
+            steps_2,
+            scheduler_2,
+            denoise,
+            handoff_mode,
+            handoff_value,
+            minimum_stage_1_steps,
+        )
     if statistics is not None:
         statistics["handoff_sigma"] = boundary_sigma
         statistics["early_handoff_protected"] = protected
@@ -1104,21 +1181,21 @@ def _run_dual_independent(
     if upscale_requested:
         stage_1_run_sigmas[-1] = 0.0
 
-    LOGGER.info(
-        "Model Relay independent dual: mode=%s, requested=%s, "
-        "stage1=%d/%d steps, stage2_start=%d/%d (%d remaining), "
-        "boundary_sigma=%.6f, upscale=%s, early_handoff_protected=%s",
-        handoff_mode,
-        handoff_value,
-        stage_1_end,
-        steps_1,
-        stage_2_start,
-        steps_2,
-        len(stage_2_sigmas) - 1,
-        boundary_sigma,
-        upscale_requested,
-        protected,
-    )
+    if handoff_mode == "steps":
+        LOGGER.info(
+            "Model Relay actual-step dual: stage1=%d, stage2=%d, boundary_sigma=%.6f, "
+            "upscale=%s, custom_sigmas=(%s,%s)",
+            steps_1, steps_2, boundary_sigma, upscale_requested,
+            custom_sigmas_1 is not None, custom_sigmas_2 is not None,
+        )
+    else:
+        LOGGER.info(
+            "Model Relay independent dual: mode=%s, requested=%s, "
+            "stage1=%d/%d steps, stage2_start=%d/%d (%d remaining), "
+            "boundary_sigma=%.6f, upscale=%s, early_handoff_protected=%s",
+            handoff_mode, handoff_value, stage_1_end, steps_1, stage_2_start, steps_2,
+            len(stage_2_sigmas) - 1, boundary_sigma, upscale_requested, protected,
+        )
 
     if graph_context is not None:
         first_offload = _should_offload(stages, 0, memory_mode, force_offload_after_stage)
@@ -1820,6 +1897,47 @@ def _independent_dual_inputs(handoff_mode):
             "hidden": {"dynprompt": "DYNPROMPT", "unique_id": "UNIQUE_ID"}}
 
 
+def _actual_dual_inputs():
+    inputs = _independent_dual_inputs("percent")
+    required, optional = inputs["required"], inputs["optional"]
+    del required["handoff_percent"]
+    del required["minimum_upscale_stage_1_steps"]
+    for stage, default, label in (("stage_one", 3, "模型一"), ("stage_two", 8, "模型二")):
+        required[f"{stage}_steps"] = (
+            "INT", {"default": default, "min": 1, "max": 10000,
+                    "display_name": f"{label}实际步数",
+                    "tooltip": (
+                        f"{label}真正执行的 sigma 区间数，不是完整计划步数。"
+                        "例如 3+8 就是一采 3 步、二采 8 步，不会按百分比减少。"
+                        "默认按两阶段实际步数之和生成时间表；改二采步数也可能改变默认一采曲线。"
+                    )},
+        )
+    required["denoise"][1]["tooltip"] = (
+        "控制未连接 SIGMAS 的阶段所使用的默认噪声时间表；自定义 SIGMAS 不再套用此强度。"
+        "0 为整体跳过采样。"
+    )
+    required["enable_stage_2"][1]["tooltip"] = (
+        "关闭或模型二三项输入不完整时只执行模型一的实际步数，并在一采前调整到最终尺寸。"
+        "最终宽高为 0 时沿用输入潜变量尺寸；模型二 SIGMAS 此时不计算。"
+    )
+    optional["sigmas_1"] = (
+        "SIGMAS", {"display_name": "模型一西格玛（可选）",
+                   "tooltip": (
+                       "未连接时按模型一调度器生成默认曲线。连接时取前 N+1 项执行 N 步；"
+                       "双采时最后使用的 sigma 必须大于 0。可连接 BasicScheduler 等原生 SIGMAS 节点。"
+                   )},
+    )
+    optional["sigmas_2"] = (
+        "SIGMAS", {"display_name": "模型二西格玛（可选）", "lazy": True,
+                   "tooltip": (
+                       "未连接时按模型二调度器生成默认曲线。连接时取后 M+1 项执行 M 步，"
+                       "整体等比例对齐一采交接 sigma；推荐末项为 0。至少需要 M+1 项。"
+                       "中途放大仍按重绘强度重新加噪，末项归零。"
+                   )},
+    )
+    return inputs
+
+
 class _ModelRelaySamplerDualIndependent:
     HANDOFF_MODE = None
     RETURN_TYPES = ("LATENT", "LATENT")
@@ -1914,10 +2032,12 @@ class _ModelRelaySamplerDualIndependent:
             kwargs["final_height"],
             kwargs["upscale_method"],
             kwargs["redraw_strength"],
-            kwargs["minimum_upscale_stage_1_steps"],
+            kwargs.get("minimum_upscale_stage_1_steps", 1),
             kwargs.get("redraw_mode", "旧版噪声上限"),
             statistics,
             (dynprompt, unique_id) if dynprompt is not None else None,
+            custom_sigmas_1=kwargs.get("sigmas_1") if self.HANDOFF_MODE == "steps" else None,
+            custom_sigmas_2=kwargs.get("sigmas_2") if self.HANDOFF_MODE == "steps" else None,
         )
         if isinstance(result, dict):
             return result
@@ -1955,6 +2075,34 @@ class ModelRelaySamplerDualSNR(_ModelRelaySamplerDualIndependent):
 
     def sample(self, handoff_snr_db, **kwargs):
         return self._sample_impl(handoff_snr_db, **kwargs)
+
+
+class ModelRelaySamplerDualSteps(_ModelRelaySamplerDualIndependent):
+    HANDOFF_MODE = "steps"
+    DESCRIPTION = (
+        "按两阶段实际步数交接的独立双采节点，例如 3+8 严格执行一采3步、二采8步。"
+        "两路可选 SIGMAS 分别替换默认曲线；一采取前 N+1 项，二采取后 M+1 项，"
+        "并对齐交接噪声。保留一采缓存复用、中途放大和单采最终尺寸逻辑。"
+    )
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return _actual_dual_inputs()
+
+    def check_lazy_status(self, enable_stage_2, stage_two_model=_MISSING_INPUT,
+                          stage_two_positive=_MISSING_INPUT, stage_two_negative=_MISSING_INPUT,
+                          sigmas_2=_MISSING_INPUT, **kwargs):
+        missing = super().check_lazy_status(
+            enable_stage_2, stage_two_model, stage_two_positive, stage_two_negative, **kwargs,
+        )
+        if (_stage_is_enabled(enable_stage_2) and sigmas_2 is None
+                and all(value is not _MISSING_INPUT for value in (
+                    stage_two_model, stage_two_positive, stage_two_negative))):
+            missing.append("sigmas_2")
+        return missing
+
+    def sample(self, **kwargs):
+        return self._sample_impl(None, **kwargs)
 
 
 class ModelRelaySamplerTriple:
@@ -2196,15 +2344,22 @@ class _ModelRelaySamplerFirstStage:
             "latent_image": ("LATENT",), "sigmas": ("SIGMAS",),
             "cfg": ("FLOAT",), "sampler_name": (comfy.samplers.KSampler.SAMPLERS,),
             "seed": ("INT",), "memory_mode": (MEMORY_MODES,), "offload": ("BOOLEAN",),
-        }}
+        }, "optional": {"denoised_output": ("BOOLEAN", {"default": False})}}
 
     def sample(self, model, positive, negative, latent_image, sigmas, cfg,
-               sampler_name, seed, memory_mode, offload):
+               sampler_name, seed, memory_mode, offload, denoised_output=False):
         stage = {"model": model, "positive": positive, "negative": negative,
                  "cfg": cfg, "sampler": sampler_name}
-        return (_independent_first_stage(
+        statistics = {"stages": [], "timings": {}} if denoised_output else None
+        started = time.perf_counter()
+        result = (_independent_first_stage(
             stage, latent_image, seed, _payload_sigmas(sigmas), memory_mode, offload,
+            statistics, denoised_output=denoised_output,
         ),)
+        if statistics is None:
+            return result
+        statistics["total_seconds"] = time.perf_counter() - started
+        return _execution_result(result, statistics, model)
 
 
 class _ModelRelaySamplerSecondStage:
@@ -2244,6 +2399,7 @@ class _ModelRelaySamplerSecondStage:
 NODE_CLASS_MAPPINGS = {
     "ModelRelaySamplerDualPercent": ModelRelaySamplerDualPercent,
     "ModelRelaySamplerDualSNR": ModelRelaySamplerDualSNR,
+    "ModelRelaySamplerDualSteps": ModelRelaySamplerDualSteps,
     "ModelRelaySamplerFirstStage": _ModelRelaySamplerFirstStage,
     "ModelRelaySamplerSecondStage": _ModelRelaySamplerSecondStage,
 }
@@ -2251,4 +2407,5 @@ NODE_CLASS_MAPPINGS = {
 NODE_DISPLAY_NAME_MAPPINGS = {
     "ModelRelaySamplerDualPercent": "模型接力采样器（双采·百分比）",
     "ModelRelaySamplerDualSNR": "模型接力采样器（双采·SNR）",
+    "ModelRelaySamplerDualSteps": "模型接力采样器（双采·步数）",
 }
