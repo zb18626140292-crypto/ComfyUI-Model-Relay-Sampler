@@ -34,6 +34,17 @@ else:
     NODE_CLASS_MAPPINGS.update(QWEN_NODE_CLASS_MAPPINGS)
     NODE_DISPLAY_NAME_MAPPINGS.update(QWEN_NODE_DISPLAY_NAME_MAPPINGS)
 
+try:
+    from .smart_memory import (
+        NODE_CLASS_MAPPINGS as MEMORY_NODE_CLASS_MAPPINGS,
+        NODE_DISPLAY_NAME_MAPPINGS as MEMORY_NODE_DISPLAY_NAME_MAPPINGS,
+    )
+except ImportError as exc:
+    logging.warning("ComfyUI Model Relay Sampler: smart memory nodes were not loaded (%s).", exc)
+else:
+    NODE_CLASS_MAPPINGS.update(MEMORY_NODE_CLASS_MAPPINGS)
+    NODE_DISPLAY_NAME_MAPPINGS.update(MEMORY_NODE_DISPLAY_NAME_MAPPINGS)
+
 __all__ = [
     "NODE_CLASS_MAPPINGS",
     "NODE_DISPLAY_NAME_MAPPINGS",

@@ -3,6 +3,31 @@
 用于让两个模型在共同 sigma 边界接力，而不是把多个完整 KSampler 串联。
 支持第一采低分辨率构图、阶段间潜变量放大和第二采高分辨率重绘。
 
+## 智能显存管理
+
+在 `image/显存管理` 分类中可找到以下两个节点。两者都能搭配普通 KSampler
+使用，也可以单独使用。原有接力采样器的参数和执行逻辑保持不变。
+
+### 采样前释放文本编码器 · `SmartUnloadTextEncoder`
+
+接入正向条件、负向条件、生成这两路条件的 CLIP 和采样所用的 MODEL，
+再将输出的正负条件分别接到采样器。默认开启，编码结束后只卸载所接文本编码器
+的显存权重。关闭开关时原样传递条件。只换种子时，ComfyUI 可能复用缓存，
+此时「管理记录」显示上次编码的结果。
+
+### 解码前按需释放 · `SmartVAEMemory`
+
+把采样结果、VAE 和采样所用的 MODEL 接入此节点，也可以接入 CLIP。
+将输出的 **采样结果和 VAE 两路** 分别接到标准 VAE 解码节点。
+显存充足时保持驻留，不足时先尝试释放所接的文本编码器，仍不足时再释放所接的
+采样模型。默认安全余量为 768 MiB。开启「自适应余量」后，节点会根据实际
+解码耗时调整后续同规格任务的预留空间。
+
+两者的「管理记录」都可以连接 `PreviewAny` 查看。显存释放针对 CUDA 设备。
+已有独立版的用户请先备份并将 `SmartUnloadTextEncoder` 和 `SmartVAEMemory`
+两个独立目录移出 `custom_nodes`，再启用整合版并重启 ComfyUI。节点 ID、端口
+和控件保持不变，原工作流无需重新接线。
+
 ## 双采·步数和双采·独立时间表（2026-11-30）
 
 - 双采·步数按两段填写的实际步数执行。可分别连接 `SIGMAS`，一采取曲线前段，二采取曲线后段并对齐交接噪声。
@@ -209,14 +234,14 @@ Illustrious → Illustrious、Flux → Flux。SDXL → Flux、SD1.5 → Flux
 git clone https://github.com/zb18626140292-crypto/ComfyUI-Model-Relay-Sampler.git
 ```
 
-仓库入口已同时注册旧接力节点和 Qwen 节点，不需要再独立安装
-`qwen_image_2_1_speedup`。不要同时启用独立 Qwen 包与本整合包，以免重复注册同名
-节点。已有手动安装的旧包建议先保留备份，再只启用一套同名节点。
+仓库入口统一注册模型接力、Qwen 和智能显存管理节点。请只启用一套同名节点，
+避免同时加载独立版 `qwen_image_2_1_speedup`、`SmartUnloadTextEncoder`
+或 `SmartVAEMemory`。已有旧包请先保留备份。
 
 也可以手动安装：
 
 将本仓库根目录（包含根 `__init__.py`、`model_relay_sampler.py`、`schedule_relay.py`、`js/` 和
-`qwen_image_2_1_speedup/`）作为一个完整的 `ComfyUI-Model-Relay-Sampler` 文件夹复制到：
+`qwen_image_2_1_speedup/`、`smart_memory/`）作为一个完整的 `ComfyUI-Model-Relay-Sampler` 文件夹复制到：
 
 `ComfyUI/custom_nodes/`
 
